@@ -34,6 +34,8 @@ const { getAiSettingsSafe, setAiSettings, getOpenAiApiKey } = require('../servic
 const { probeMediaDurationSeconds } = require('../services/probeMediaDuration.js');
 const { estimateRoughCostUsd, estimateRoughCostUsdOllamaLocal } = require('../services/ai/estimateRoughCost.js');
 const { exportAiReelJob } = require('../services/video/exportAiReelJob.js');
+const { exportTimelineJob } = require('../services/video/exportTimelineJob.js');
+const { validateExportTimelineRequest } = require('../services/validateExportTimelineRequest.js');
 
 /** @type {Map<string, { cancel: () => void }>} */
 const jobs = new Map();
@@ -204,6 +206,23 @@ function registerIpcHandlers() {
     }
     const filePath = filePaths[0];
     return { canceled: false, path: filePath, name: path.basename(filePath) };
+  });
+
+  ipcMain.handle('dialog:openVideos', async () => {
+    const win = BrowserWindow.getFocusedWindow();
+    const { canceled, filePaths } = await dialog.showOpenDialog(win ?? undefined, {
+      title: 'Import media',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Media', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'mp3', 'wav', 'm4a', 'aac'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    });
+    if (canceled || !Array.isArray(filePaths) || filePaths.length === 0) {
+      return { canceled: true, items: [] };
+    }
+    const items = filePaths.map((p) => ({ path: p, name: path.basename(p) }));
+    return { canceled: false, items };
   });
 
   ipcMain.handle('dialog:openLut', async () => {
@@ -494,6 +513,38 @@ function registerIpcHandlers() {
       if (jobId) {
         jobs.delete(jobId);
       }
+    }
+  });
+
+  ipcMain.handle('video:exportTimeline', async (_event, body) => {
+    const jobId = typeof body?.jobId === 'string' ? body.jobId : null;
+    const ac = new AbortController();
+    if (jobId) {
+      jobs.set(jobId, { cancel: () => ac.abort() });
+    }
+    try {
+      const v = validateExportTimelineRequest(body);
+      if (!v.ok) throw new Error(v.error);
+
+      await exportTimelineJob({
+        outputPath: v.outputPath,
+        timeline: v.timeline,
+        settings: v.settings,
+        signal: ac.signal,
+        onProgress: (p) => {
+          if (!jobId) return;
+          sendJobEvent(_event.sender, 'video:progress', {
+            jobId,
+            phase: p.phase,
+            percent: typeof p.percent === 'number' ? p.percent : null,
+            timemark: null,
+          });
+        },
+      });
+
+      return { ok: true, outputPath: v.outputPath };
+    } finally {
+      if (jobId) jobs.delete(jobId);
     }
   });
 }

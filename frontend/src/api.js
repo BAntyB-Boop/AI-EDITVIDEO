@@ -75,3 +75,11 @@ export async function requestExportAiReel(body) {
   }
   return api.exportAiReel(body);
 }
+
+export async function requestExportTimeline(body) {
+  const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+  if (!api?.exportTimeline) {
+    throw new Error('Timeline export requires the Electron app.');
+  }
+  return api.exportTimeline(body);
+}

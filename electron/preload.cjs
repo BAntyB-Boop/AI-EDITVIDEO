@@ -3,6 +3,7 @@ const { pathToFileURL } = require('node:url');
 
 const ALLOWED_INVOKE = new Set([
   'dialog:openVideo',
+  'dialog:openVideos',
   'dialog:openLut',
   'dialog:saveTrimmedVideo',
   'video:trim',
@@ -10,6 +11,7 @@ const ALLOWED_INVOKE = new Set([
   'video:cancel',
   'video:preview',
   'video:exportAiReel',
+  'video:exportTimeline',
   'project:save',
   'project:open',
   'ai:getSettings',
@@ -31,6 +33,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   platform: process.platform,
   ipc,
   openVideoFile: () => ipcRenderer.invoke('dialog:openVideo'),
+  openVideoFiles: () => ipcRenderer.invoke('dialog:openVideos'),
   openLutFile: () => ipcRenderer.invoke('dialog:openLut'),
   saveTrimmedVideo: (options) => ipcRenderer.invoke('dialog:saveTrimmedVideo', options),
   trimVideo: (payload) => ipcRenderer.invoke('video:trim', payload),
@@ -49,6 +52,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   estimateAiRough: (payload) => ipcRenderer.invoke('ai:estimateRough', payload),
   generateAiHighlights: (payload) => ipcRenderer.invoke('ai:generateHighlights', payload),
   exportAiReel: (payload) => ipcRenderer.invoke('video:exportAiReel', payload),
+  exportTimeline: (payload) => ipcRenderer.invoke('video:exportTimeline', payload),
   pathToFileURLFromPath: (p) => pathToFileURL(p).href,
   getPathForFile(file) {
     try {

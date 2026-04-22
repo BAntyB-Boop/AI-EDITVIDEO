@@ -3,12 +3,30 @@ import {
   cancelJob,
   requestAiGenerateHighlights,
   requestExportAiReel,
+  requestExportTimeline,
   requestMerge,
   requestPreview,
   requestTrim,
 } from './api.js';
+import ClipInspectorPanel from './components/ClipInspectorPanel.jsx';
 import EditorSidebar from './components/EditorSidebar.jsx';
+import MediaBinPanel from './components/MediaBinPanel.jsx';
+import TimelinePanel from './components/TimelinePanel.jsx';
 import VideoPlayerPanel from './components/VideoPlayerPanel.jsx';
+import { probeAssetInRenderer } from './timeline/probeAssetInRenderer.js';
+import { useMediaLibrary } from './timeline/useMediaLibrary.js';
+import {
+  addTrack,
+  buildAssetsById,
+  computeTimelineDurationSec,
+  createEmptyTimeline,
+  deleteItem,
+  insertClipAtPlayhead,
+  removeTrack,
+  setTimelineDurationFromAssets,
+  splitItemAtPlayhead,
+  updateItemTiming,
+} from './timeline/timelineModel.js';
 import { overlapsAny, segmentsListHasOverlap } from './utils/segments.js';
 
 function clamp(n, min, max) {
@@ -26,6 +44,8 @@ function isElectronVideoPicker() {
 }
 
 export default function App() {
+  const [mode, setMode] = useState('segments'); // 'segments' | 'timeline'
+
   const [videoUrl, setVideoUrl] = useState(null);
   const [originalVideoUrl, setOriginalVideoUrl] = useState(null);
   const [sourcePath, setSourcePath] = useState(null);
@@ -56,6 +76,108 @@ export default function App() {
 
   const hasVideo = Boolean(videoUrl);
   const electronVideo = isElectronVideoPicker();
+
+  // Phase 1: media bin + multi-track timeline.
+  const { assets, addAssets, setAssetMeta } = useMediaLibrary();
+  const [selectedAssetId, setSelectedAssetId] = useState(null);
+  const assetsById = useMemo(() => buildAssetsById(assets), [assets]);
+  const [timeline, setTimeline] = useState(() => createEmptyTimeline());
+  const [zoomPxPerSec, setZoomPxPerSec] = useState(80);
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const [selectedItemId, setSelectedItemId] = useState(null);
+  const [selectedInsertTrackId, setSelectedInsertTrackId] = useState(null);
+  const [timelineError, setTimelineError] = useState(null);
+
+  const timelineTracksFlat = useMemo(
+    () => timeline.tracks.map((t) => ({ id: t.id, name: t.name, type: t.type })),
+    [timeline.tracks]
+  );
+
+  const selectedItem = useMemo(() => {
+    for (const tr of timeline.tracks) {
+      const it = tr.items.find((x) => x.id === selectedItemId);
+      if (it) return it;
+    }
+    return null;
+  }, [selectedItemId, timeline.tracks]);
+
+  const buildTimelineExportPayload = useCallback(() => {
+    // Convert timeline model to export payload with mediaPath on each item.
+    return {
+      durationSec: timeline.durationSec,
+      tracks: timeline.tracks.map((tr) => ({
+        id: tr.id,
+        type: tr.type,
+        name: tr.name,
+        items: tr.items.map((it) => {
+          const asset = assetsById[it.mediaId];
+          return {
+            id: it.id,
+            mediaPath: asset?.path ?? '',
+            timelineStartSec: it.timelineStartSec,
+            timelineEndSec: it.timelineEndSec,
+            sourceInSec: it.sourceInSec,
+            sourceOutSec: it.sourceOutSec,
+          };
+        }),
+      })),
+    };
+  }, [assetsById, timeline.durationSec, timeline.tracks]);
+
+  const onExportTimeline = useCallback(async () => {
+    setTimelineError(null);
+    const api = window.electronAPI;
+    if (!api?.saveTrimmedVideo) {
+      setTimelineError('Timeline export requires the Electron app save dialog.');
+      return;
+    }
+    if (!api?.exportTimeline) {
+      setTimelineError('Timeline export IPC is not available.');
+      return;
+    }
+    const hasAnyItem = timeline.tracks.some((t) => t.items.length > 0);
+    if (!hasAnyItem) {
+      setTimelineError('Timeline is empty.');
+      return;
+    }
+    // Ensure all items resolve to disk paths.
+    for (const tr of timeline.tracks) {
+      for (const it of tr.items) {
+        const asset = assetsById[it.mediaId];
+        if (!asset?.path) {
+          setTimelineError('Some timeline items have no disk path. Import via the native picker.');
+          return;
+        }
+      }
+    }
+
+    const jobId =
+      typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `job-${Date.now()}`;
+
+    setBusy(true);
+    setProgress({ jobId, percent: 0, phase: 'timeline:encode' });
+    try {
+      const save = await api.saveTrimmedVideo({
+        title: 'Export timeline',
+        defaultName: 'timeline_export.mp4',
+      });
+      if (save.canceled || !save.filePath) return;
+
+      const payload = buildTimelineExportPayload();
+      const r = await requestExportTimeline({
+        jobId,
+        outputPath: save.filePath,
+        timeline: payload,
+        settings: { ...settings, fastCopy: false, width: 1280, height: 720, fps: 30 },
+      });
+      setMessage(`Timeline exported: ${r.outputPath}`);
+    } catch (e) {
+      setTimelineError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
+  }, [assetsById, buildTimelineExportPayload, settings, timeline.tracks]);
 
   useEffect(() => {
     return () => {
@@ -112,6 +234,14 @@ export default function App() {
     setEffects([]);
   }, []);
 
+  // Keep default insert track selection stable.
+  useEffect(() => {
+    if (!selectedInsertTrackId || !timeline.tracks.some((t) => t.id === selectedInsertTrackId)) {
+      const firstVideo = timeline.tracks.find((t) => t.type === 'video') ?? timeline.tracks[0] ?? null;
+      setSelectedInsertTrackId(firstVideo?.id ?? null);
+    }
+  }, [selectedInsertTrackId, timeline.tracks]);
+
   const handleElectronOpenVideo = useCallback(async () => {
     const api = window.electronAPI;
     if (!api?.openVideoFile || !api.pathToFileURLFromPath) return;
@@ -128,6 +258,70 @@ export default function App() {
     setFileName(r.name || r.path);
     setProjectPath(null);
   }, [resetForNewSource]);
+
+  const handleImportMedia = useCallback(async () => {
+    setTimelineError(null);
+    const api = window.electronAPI;
+    if (api?.openVideoFiles) {
+      const r = await api.openVideoFiles();
+      if (!r || r.canceled) return;
+      addAssets(r.items);
+      // Select first newly imported.
+      const first = r.items?.[0];
+      if (first?.path) {
+        // Selection will happen after addAssets; best-effort by path match.
+        setTimeout(() => {
+          // noop; selection handled below in effect.
+        }, 0);
+      }
+      return;
+    }
+
+    // Browser fallback: use input (pathless; still allows probing/preview).
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = 'video/*,audio/*';
+    input.onchange = () => {
+      const files = Array.from(input.files ?? []);
+      const items = files.map((f) => ({ path: f.name, name: f.name, file: f }));
+      // Only keep in-memory URLs for preview; timeline export requires disk paths anyway.
+      addAssets(items);
+    };
+    input.click();
+  }, [addAssets]);
+
+  // Probe asset durations (renderer metadata) when imported.
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api?.pathToFileURLFromPath) return;
+    let cancelled = false;
+    (async () => {
+      for (const a of assets) {
+        if (cancelled) return;
+        if (Number.isFinite(Number(a.durationSec)) && Number(a.durationSec) > 0) continue;
+        if (!a.path) continue;
+        const url = api.pathToFileURLFromPath(a.path);
+        const meta = await probeAssetInRenderer(url);
+        if (cancelled) return;
+        if (meta?.durationSec) {
+          setAssetMeta(a.id, meta);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [assets, setAssetMeta]);
+
+  // When media bin has assets, initialize a reasonable timeline duration.
+  useEffect(() => {
+    setTimeline((prev) => {
+      const next = setTimelineDurationFromAssets(prev, assets);
+      next.durationSec = computeTimelineDurationSec(next, assetsById);
+      return next;
+    });
+  }, [assets, assetsById]);
 
   const onPickFile = useCallback(
     (file) => {
@@ -732,76 +926,263 @@ export default function App() {
   return (
     <div className="flex h-full min-h-0 flex-col bg-slate-950 text-slate-100">
       <header className="shrink-0 border-b border-slate-800 px-4 py-2.5">
-        <h1 className="text-base font-semibold tracking-tight">Desktop Video Editor</h1>
-        <p className="text-xs text-slate-500">
-          Cut / export run ffmpeg in Electron main; merge uses segment order (top → bottom).
-        </p>
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-base font-semibold tracking-tight">Desktop Video Editor</h1>
+            <p className="text-xs text-slate-500">
+              Segments editor (ffmpeg) + experimental multi-track timeline (Phase 1).
+            </p>
+          </div>
+          <div className="flex shrink-0 gap-2">
+            <button
+              type="button"
+              onClick={() => setMode('segments')}
+              className={[
+                'rounded-md border px-3 py-1.5 text-xs',
+                mode === 'segments' ? 'border-indigo-500 bg-indigo-950/40 text-slate-100' : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800',
+              ].join(' ')}
+            >
+              Segments
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('timeline')}
+              className={[
+                'rounded-md border px-3 py-1.5 text-xs',
+                mode === 'timeline' ? 'border-indigo-500 bg-indigo-950/40 text-slate-100' : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800',
+              ].join(' ')}
+            >
+              Timeline (multi-track)
+            </button>
+          </div>
+        </div>
       </header>
 
       <div className="flex min-h-0 flex-1 flex-row">
-        <VideoPlayerPanel
-          videoUrl={videoUrl}
-          fileName={fileName}
-          duration={duration}
-          currentTime={currentTime}
-          isPlaying={isPlaying}
-          onPickFile={onPickFile}
-          onElectronPick={electronVideo ? handleElectronOpenVideo : undefined}
-          onTimeUpdate={setCurrentTime}
-          onDurationChange={onDurationChange}
-          onPlayingChange={setIsPlaying}
-          onVideoEl={setVideoEl}
-          secondaryAction={
-            sourcePath
-              ? {
-                  label: previewMode ? 'Back' : 'Preview effects',
-                  onClick: onTogglePreviewEffects,
-                  disabled: busy,
+        {mode === 'segments' ? (
+          <>
+            <VideoPlayerPanel
+              videoUrl={videoUrl}
+              fileName={fileName}
+              duration={duration}
+              currentTime={currentTime}
+              isPlaying={isPlaying}
+              onPickFile={onPickFile}
+              onElectronPick={electronVideo ? handleElectronOpenVideo : undefined}
+              onTimeUpdate={setCurrentTime}
+              onDurationChange={onDurationChange}
+              onPlayingChange={setIsPlaying}
+              onVideoEl={setVideoEl}
+              secondaryAction={
+                sourcePath
+                  ? {
+                      label: previewMode ? 'Back' : 'Preview effects',
+                      onClick: onTogglePreviewEffects,
+                      disabled: busy,
+                    }
+                  : null
+              }
+            />
+            <EditorSidebar
+              canExportDisk={Boolean(sourcePath) && segments.length > 0}
+              sourcePath={sourcePath}
+              onGenerateAi={onGenerateAi}
+              onExportAiReel={onExportAiReel}
+              canExportAiReel={Boolean(sourcePath) && segments.length > 0}
+              settings={settings}
+              onSettingsChange={setSettings}
+              effects={effects}
+              onEffectsChange={setEffects}
+              onPickLutFile={onPickLutFile}
+              duration={duration}
+              currentTime={currentTime}
+              startInput={startInput}
+              endInput={endInput}
+              onStartInput={(v) => {
+                setStartInput(v);
+                setError(null);
+              }}
+              onEndInput={(v) => {
+                setEndInput(v);
+                setError(null);
+              }}
+              onSetStartFromPlayhead={onSetStartFromPlayhead}
+              onSetEndFromPlayhead={onSetEndFromPlayhead}
+              onAddSegment={onAddSegment}
+              onCutClip={onCutClip}
+              onExport={onExport}
+              segments={segments}
+              onSelectSegment={onSelectSegment}
+              onMoveSegment={onMoveSegment}
+              onDeleteSegment={onDeleteSegment}
+              onSaveProject={onSaveProject}
+              onOpenProject={onOpenProject}
+              progress={progress}
+              onCancel={busy ? onCancel : undefined}
+              message={message}
+              error={error}
+              busy={busy}
+              hasVideo={hasVideo}
+            />
+          </>
+        ) : (
+          <>
+            <MediaBinPanel
+              assets={assets}
+              selectedAssetId={selectedAssetId}
+              onSelect={(id) => {
+                setSelectedAssetId(id);
+                setTimelineError(null);
+                const a = assetsById[id];
+                const api = window.electronAPI;
+                if (a?.path && api?.pathToFileURLFromPath) {
+                  setVideoUrl(api.pathToFileURLFromPath(a.path));
+                  setFileName(a.name);
+                  setSourcePath(a.path);
                 }
-              : null
-          }
-        />
-        <EditorSidebar
-          canExportDisk={Boolean(sourcePath) && segments.length > 0}
-          sourcePath={sourcePath}
-          onGenerateAi={onGenerateAi}
-          onExportAiReel={onExportAiReel}
-          canExportAiReel={Boolean(sourcePath) && segments.length > 0}
-          settings={settings}
-          onSettingsChange={setSettings}
-          effects={effects}
-          onEffectsChange={setEffects}
-          onPickLutFile={onPickLutFile}
-          duration={duration}
-          currentTime={currentTime}
-          startInput={startInput}
-          endInput={endInput}
-          onStartInput={(v) => {
-            setStartInput(v);
-            setError(null);
-          }}
-          onEndInput={(v) => {
-            setEndInput(v);
-            setError(null);
-          }}
-          onSetStartFromPlayhead={onSetStartFromPlayhead}
-          onSetEndFromPlayhead={onSetEndFromPlayhead}
-          onAddSegment={onAddSegment}
-          onCutClip={onCutClip}
-          onExport={onExport}
-          segments={segments}
-          onSelectSegment={onSelectSegment}
-          onMoveSegment={onMoveSegment}
-          onDeleteSegment={onDeleteSegment}
-          onSaveProject={onSaveProject}
-          onOpenProject={onOpenProject}
-          progress={progress}
-          onCancel={busy ? onCancel : undefined}
-          message={message}
-          error={error}
-          busy={busy}
-          hasVideo={hasVideo}
-        />
+              }}
+              onImport={handleImportMedia}
+              busy={busy}
+            />
+
+            <div className="flex min-w-0 flex-1 flex-col">
+              <VideoPlayerPanel
+                videoUrl={videoUrl}
+                fileName={fileName}
+                duration={duration}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                onPickFile={onPickFile}
+                onElectronPick={electronVideo ? handleElectronOpenVideo : undefined}
+                onTimeUpdate={(t) => {
+                  setCurrentTime(t);
+                  setPlayheadSec(t);
+                }}
+                onDurationChange={(d) => {
+                  onDurationChange(d);
+                }}
+                onPlayingChange={setIsPlaying}
+                onVideoEl={setVideoEl}
+              />
+
+              <div className="shrink-0 border-t border-slate-800 bg-slate-950/80 px-4 py-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <span>Zoom</span>
+                    <input
+                      type="range"
+                      min={20}
+                      max={220}
+                      step={5}
+                      value={zoomPxPerSec}
+                      onChange={(e) => setZoomPxPerSec(Number(e.target.value))}
+                      className="w-48 accent-indigo-500"
+                    />
+                    <span className="font-mono text-slate-300">{zoomPxPerSec}px/s</span>
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    Playhead synced to preview time. Click ruler to set playhead.
+                  </div>
+                </div>
+              </div>
+
+              <TimelinePanel
+                timeline={timeline}
+                assetsById={assetsById}
+                zoomPxPerSec={zoomPxPerSec}
+                playheadSec={playheadSec}
+                selectedItemId={selectedItemId}
+                onPlayhead={(sec) => {
+                  setPlayheadSec(sec);
+                  if (videoEl) {
+                    try {
+                      videoEl.currentTime = sec;
+                    } catch (_) {
+                      /* ignore */
+                    }
+                  }
+                }}
+                onSelectItem={(id) => {
+                  setSelectedItemId(id);
+                  setTimelineError(null);
+                }}
+                onAddTrack={(type) => {
+                  setTimeline((prev) => addTrack(prev, type));
+                }}
+                onRemoveTrack={(trackId) => {
+                  setTimeline((prev) => removeTrack(prev, trackId));
+                  if (selectedItemId) setSelectedItemId(null);
+                }}
+                busy={busy}
+              />
+            </div>
+
+            <ClipInspectorPanel
+              selectedItem={selectedItem}
+              selectedTrackId={selectedInsertTrackId}
+              assetsById={assetsById}
+              playheadSec={playheadSec}
+              busy={busy}
+              onSelectTrack={(id) => setSelectedInsertTrackId(id)}
+              tracks={timelineTracksFlat}
+              onExportTimeline={onExportTimeline}
+              canExportTimeline={timeline.tracks.some((t) => t.items.length > 0)}
+              onInsertAtPlayhead={() => {
+                setTimelineError(null);
+                const mediaId = selectedAssetId;
+                const trackId = selectedInsertTrackId;
+                if (!mediaId) {
+                  setTimelineError('Select a media item to insert.');
+                  return;
+                }
+                if (!trackId) {
+                  setTimelineError('Select a track.');
+                  return;
+                }
+                const r = insertClipAtPlayhead(timeline, assetsById, trackId, mediaId, playheadSec);
+                if (!r.ok) {
+                  setTimelineError(r.error);
+                  return;
+                }
+                setTimeline(r.timeline);
+                setSelectedItemId(null);
+              }}
+              onUpdateItem={(patch) => {
+                if (!selectedItemId) return;
+                setTimelineError(null);
+                const r = updateItemTiming(timeline, assetsById, selectedItemId, patch);
+                if (!r.ok) {
+                  setTimelineError(r.error);
+                  return;
+                }
+                setTimeline(r.timeline);
+              }}
+              onSplitAtPlayhead={() => {
+                if (!selectedItemId) return;
+                setTimelineError(null);
+                const r = splitItemAtPlayhead(timeline, assetsById, selectedItemId, playheadSec);
+                if (!r.ok) {
+                  setTimelineError(r.error);
+                  return;
+                }
+                setTimeline(r.timeline);
+                setSelectedItemId(r.rightId ?? null);
+              }}
+              onDeleteItem={() => {
+                if (!selectedItemId) return;
+                setTimelineError(null);
+                const r = deleteItem(timeline, assetsById, selectedItemId);
+                if (!r.ok) {
+                  setTimelineError(r.error);
+                  return;
+                }
+                setTimeline(r.timeline);
+                setSelectedItemId(null);
+              }}
+              error={timelineError}
+            />
+          </>
+        )}
       </div>
     </div>
   );
