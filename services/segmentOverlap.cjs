@@ -1,0 +1,16 @@
+function segmentsOverlap(a, b) {
+  return a.start < b.end && b.start < a.end;
+}
+
+function segmentsListHasOverlap(list) {
+  for (let i = 0; i < list.length; i += 1) {
+    for (let j = i + 1; j < list.length; j += 1) {
+      if (segmentsOverlap(list[i], list[j])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+module.exports = { segmentsOverlap, segmentsListHasOverlap };

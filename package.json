@@ -47,6 +47,15 @@
     "asarUnpack": [
       "node_modules/ffmpeg-static/**"
     ],
+    "extraResources": [
+      {
+        "from": "assets/fonts",
+        "to": "fonts",
+        "filter": [
+          "**/*.ttf"
+        ]
+      }
+    ],
     "win": {
       "target": [
         {
